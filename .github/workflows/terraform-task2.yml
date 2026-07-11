@@ -1,0 +1,312 @@
+name: Terraform Task 2
+
+on:
+  pull_request:
+    branches:
+      - dev
+    paths:
+      - "Task2Advanced/**"
+      - ".github/workflows/terraform-task2.yml"
+
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - dev
+          - stage
+          - prod
+
+      action:
+        description: "Terraform action"
+        required: true
+        type: choice
+        options:
+          - plan
+          - apply
+
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  TF_VERSION: "1.15.8"
+
+jobs:
+  validate:
+    name: Validate ${{ matrix.environment }}
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        environment:
+          - dev
+          - stage
+          - prod
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Check formatting
+        run: terraform fmt -check -recursive Task2Advanced
+
+      - name: Initialize without backend
+        run: |
+          terraform \
+            -chdir=Task2Advanced/envs/${{ matrix.environment }} \
+            init \
+            -backend=false \
+            -input=false
+
+      - name: Validate configuration
+        run: |
+          terraform \
+            -chdir=Task2Advanced/envs/${{ matrix.environment }} \
+            validate \
+            -no-color
+
+  pull-request-plan:
+    name: Plan ${{ matrix.environment }}
+    needs: validate
+
+    # Секреты не выдаются Pull Request из fork-репозиториев.
+    if: >
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        environment:
+          - dev
+          - stage
+          - prod
+
+    concurrency:
+      group: terraform-task2-pr-${{ matrix.environment }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+
+    env:
+      YC_SERVICE_ACCOUNT_ID: ${{ vars.YC_SERVICE_ACCOUNT_ID }}
+      YC_CLOUD_ID: ${{ vars.YC_CLOUD_ID }}
+      YC_FOLDER_ID: ${{ vars.YC_FOLDER_ID }}
+      OIDC_AUDIENCE: ${{ vars.OIDC_AUDIENCE }}
+
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      TF_VAR_ssh_public_key: ${{ secrets.TF_VAR_SSH_PUBLIC_KEY }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Authenticate in Yandex Cloud
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OIDC_RESPONSE="$(curl \
+            --fail-with-body \
+            --silent \
+            --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OIDC_AUDIENCE}")"
+
+          OIDC_TOKEN="$(jq -r '.value // empty' <<< "${OIDC_RESPONSE}")"
+
+          if [[ -z "${OIDC_TOKEN}" ]]; then
+            echo "GitHub OIDC token was not returned."
+            exit 1
+          fi
+
+          IAM_RESPONSE="$(curl \
+            --fail-with-body \
+            --silent \
+            --show-error \
+            -X POST \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+            --data-urlencode "requested_token_type=urn:ietf:params:oauth:token-type:access_token" \
+            --data-urlencode "audience=${YC_SERVICE_ACCOUNT_ID}" \
+            --data-urlencode "subject_token=${OIDC_TOKEN}" \
+            --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token" \
+            "https://auth.yandex.cloud/oauth/token")"
+
+          IAM_TOKEN="$(jq -r '.access_token // empty' <<< "${IAM_RESPONSE}")"
+
+          if [[ -z "${IAM_TOKEN}" ]]; then
+            echo "Yandex Cloud IAM token was not returned."
+            exit 1
+          fi
+
+          echo "::add-mask::${IAM_TOKEN}"
+          echo "YC_TOKEN=${IAM_TOKEN}" >> "${GITHUB_ENV}"
+
+      - name: Initialize remote backend
+        run: |
+          terraform \
+            -chdir=Task2Advanced/envs/${{ matrix.environment }} \
+            init \
+            -reconfigure \
+            -input=false \
+            -backend-config="../../backend/${{ matrix.environment }}.s3.tfbackend"
+
+      - name: Validate configuration
+        run: |
+          terraform \
+            -chdir=Task2Advanced/envs/${{ matrix.environment }} \
+            validate \
+            -no-color
+
+      - name: Create speculative plan
+        run: |
+          terraform \
+            -chdir=Task2Advanced/envs/${{ matrix.environment }} \
+            plan \
+            -input=false \
+            -no-color \
+            -lock-timeout=5m \
+            -var-file="${{ matrix.environment }}.tfvars"
+
+  manual-deployment:
+    name: ${{ inputs.action }} ${{ inputs.environment }}
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    environment:
+      name: ${{ inputs.environment }}
+
+    concurrency:
+      group: terraform-task2-${{ inputs.environment }}
+      cancel-in-progress: false
+
+    env:
+      YC_SERVICE_ACCOUNT_ID: ${{ vars.YC_SERVICE_ACCOUNT_ID }}
+      YC_CLOUD_ID: ${{ vars.YC_CLOUD_ID }}
+      YC_FOLDER_ID: ${{ vars.YC_FOLDER_ID }}
+      OIDC_AUDIENCE: ${{ vars.OIDC_AUDIENCE }}
+
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+
+      TF_VAR_ssh_public_key: ${{ secrets.TF_VAR_SSH_PUBLIC_KEY }}
+
+      TARGET_ENVIRONMENT: ${{ inputs.environment }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Authenticate in Yandex Cloud
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          OIDC_RESPONSE="$(curl \
+            --fail-with-body \
+            --silent \
+            --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${OIDC_AUDIENCE}")"
+
+          OIDC_TOKEN="$(jq -r '.value // empty' <<< "${OIDC_RESPONSE}")"
+
+          if [[ -z "${OIDC_TOKEN}" ]]; then
+            echo "GitHub OIDC token was not returned."
+            exit 1
+          fi
+
+          IAM_RESPONSE="$(curl \
+            --fail-with-body \
+            --silent \
+            --show-error \
+            -X POST \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+            --data-urlencode "requested_token_type=urn:ietf:params:oauth:token-type:access_token" \
+            --data-urlencode "audience=${YC_SERVICE_ACCOUNT_ID}" \
+            --data-urlencode "subject_token=${OIDC_TOKEN}" \
+            --data-urlencode "subject_token_type=urn:ietf:params:oauth:token-type:id_token" \
+            "https://auth.yandex.cloud/oauth/token")"
+
+          IAM_TOKEN="$(jq -r '.access_token // empty' <<< "${IAM_RESPONSE}")"
+
+          if [[ -z "${IAM_TOKEN}" ]]; then
+            echo "Yandex Cloud IAM token was not returned."
+            exit 1
+          fi
+
+          echo "::add-mask::${IAM_TOKEN}"
+          echo "YC_TOKEN=${IAM_TOKEN}" >> "${GITHUB_ENV}"
+
+      - name: Initialize remote backend
+        run: |
+          terraform \
+            -chdir=Task2Advanced/envs/${TARGET_ENVIRONMENT} \
+            init \
+            -reconfigure \
+            -input=false \
+            -backend-config="../../backend/${TARGET_ENVIRONMENT}.s3.tfbackend"
+
+      - name: Validate configuration
+        run: |
+          terraform \
+            -chdir=Task2Advanced/envs/${TARGET_ENVIRONMENT} \
+            validate \
+            -no-color
+
+      - name: Create saved plan
+        run: |
+          terraform \
+            -chdir=Task2Advanced/envs/${TARGET_ENVIRONMENT} \
+            plan \
+            -input=false \
+            -no-color \
+            -lock-timeout=5m \
+            -var-file="${TARGET_ENVIRONMENT}.tfvars" \
+            -out=tfplan
+
+      - name: Apply saved plan
+        if: inputs.action == 'apply'
+        run: |
+          terraform \
+            -chdir=Task2Advanced/envs/${TARGET_ENVIRONMENT} \
+            apply \
+            -input=false \
+            -lock-timeout=5m \
+            tfplan
