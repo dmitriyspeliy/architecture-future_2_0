@@ -18,3 +18,5 @@ override.tf
 override.tf.json
 *_override.tf
 *_override.tf.json
+# Structurizr generated files
+Task3Advanced/diagrams/generated/
