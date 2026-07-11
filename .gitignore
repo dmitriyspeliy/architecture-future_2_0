@@ -1,0 +1,22 @@
+.idea
+
+# Terraform working directories
+.terraform/
+
+# Terraform state
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+
+# Plans and crash logs
+*.tfplan
+crash.log
+crash.*.log
+
+# Local overrides
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+# Structurizr generated files
+Task3Advanced/diagrams/generated/
